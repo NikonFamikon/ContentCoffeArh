@@ -78,6 +78,35 @@ CREATE TABLE IF NOT EXISTS facts_used (
     hash    TEXT PRIMARY KEY,
     used_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS vk_groups (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id INTEGER NOT NULL UNIQUE,
+    name     TEXT NOT NULL DEFAULT '',
+    token    TEXT NOT NULL DEFAULT '',
+    enabled  INTEGER NOT NULL DEFAULT 1,
+    morning  INTEGER NOT NULL DEFAULT 1,
+    fact     INTEGER NOT NULL DEFAULT 1,
+    custom   INTEGER NOT NULL DEFAULT 1,
+    added_by INTEGER,
+    added_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS materials (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    title    TEXT NOT NULL DEFAULT '',
+    source   TEXT NOT NULL DEFAULT '',
+    content  TEXT NOT NULL DEFAULT '',
+    chars    INTEGER NOT NULL DEFAULT 0,
+    enabled  INTEGER NOT NULL DEFAULT 1,
+    added_by INTEGER,
+    added_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS material_chunks (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    material_id INTEGER NOT NULL,
+    chunk_no    INTEGER NOT NULL,
+    content     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_material_chunks_material ON material_chunks(material_id);
 """
 
 DEFAULT_SETTINGS: dict[str, str] = {
@@ -97,6 +126,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "morning_time": config.morning_time,
     "fact_time": config.fact_time,
     "autopilot": "1",
+    "vk_token": config.vk_token,
+    "vk_api_version": config.vk_api_version,
+    "kb_enabled": "1",
 }
 
 
@@ -136,6 +168,13 @@ async def init_db() -> None:
                 """INSERT INTO channels(chat_id, title, added_at) VALUES(?, '', ?)
                    ON CONFLICT(chat_id) DO NOTHING""",
                 (config.channel_id, utcnow()),
+            )
+        group_id = str(config.vk_group_id or "").strip().lstrip("-")
+        if group_id.isdigit():
+            await db.execute(
+                """INSERT INTO vk_groups(group_id, added_at) VALUES(?, ?)
+                   ON CONFLICT(group_id) DO NOTHING""",
+                (int(group_id), utcnow()),
             )
         await db.commit()
 
@@ -263,6 +302,142 @@ async def remove_channel(channel_id: int) -> None:
         await db.commit()
 
 
+# ------------------------------- vk groups ---------------------------------
+async def list_vk_groups(enabled_only: bool = False) -> list[dict[str, Any]]:
+    query = "SELECT * FROM vk_groups"
+    if enabled_only:
+        query += " WHERE enabled=1"
+    query += " ORDER BY id ASC"
+    async with conn() as db:
+        cur = await db.execute(query)
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+async def vk_groups_for_kind(kind: str) -> list[dict[str, Any]]:
+    column = {"morning": "morning", "fact": "fact"}.get(kind, "custom")
+    async with conn() as db:
+        cur = await db.execute(
+            f"SELECT * FROM vk_groups WHERE enabled=1 AND {column}=1 ORDER BY id ASC"
+        )
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+async def add_vk_group(group_id: int, name: str, token: str, added_by: int | None) -> int:
+    async with conn() as db:
+        await db.execute(
+            """INSERT INTO vk_groups(group_id, name, token, added_by, added_at)
+               VALUES(?, ?, ?, ?, ?)
+               ON CONFLICT(group_id) DO UPDATE SET
+                 name=excluded.name, token=excluded.token, enabled=1""",
+            (int(group_id), name, token, added_by, utcnow()),
+        )
+        await db.commit()
+        cur = await db.execute("SELECT id FROM vk_groups WHERE group_id=?", (int(group_id),))
+        row = await cur.fetchone()
+        return int(row["id"])
+
+
+async def update_vk_group(group_id: int, **fields: Any) -> None:
+    allowed = {"enabled", "morning", "fact", "custom", "name", "token"}
+    fields = {k: v for k, v in fields.items() if k in allowed}
+    if not fields:
+        return
+    cols = ", ".join(f"{key}=?" for key in fields)
+    async with conn() as db:
+        await db.execute(
+            f"UPDATE vk_groups SET {cols} WHERE group_id=?", (*fields.values(), int(group_id))
+        )
+        await db.commit()
+
+
+async def remove_vk_group(group_id: int) -> None:
+    async with conn() as db:
+        await db.execute("DELETE FROM vk_groups WHERE group_id=?", (int(group_id),))
+        await db.commit()
+
+
+async def has_publish_target(kind: str) -> bool:
+    return bool(await channels_for_kind(kind)) or bool(await vk_groups_for_kind(kind))
+
+
+# -------------------------------- materials --------------------------------
+async def add_material(*, title: str, source: str, content: str, chunks: list[str],
+                       added_by: int | None) -> int:
+    async with conn() as db:
+        cur = await db.execute(
+            """INSERT INTO materials(title, source, content, chars, added_by, added_at)
+               VALUES(?, ?, ?, ?, ?, ?)""",
+            (title, source, content, len(content), added_by, utcnow()),
+        )
+        material_id = int(cur.lastrowid)
+        await db.executemany(
+            "INSERT INTO material_chunks(material_id, chunk_no, content) VALUES(?, ?, ?)",
+            [(material_id, index, chunk) for index, chunk in enumerate(chunks)],
+        )
+        await db.commit()
+        return material_id
+
+
+async def list_materials(limit: int = 200) -> list[dict[str, Any]]:
+    async with conn() as db:
+        cur = await db.execute("SELECT * FROM materials ORDER BY id DESC LIMIT ?", (limit,))
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+async def get_material(material_id: int) -> dict[str, Any] | None:
+    async with conn() as db:
+        cur = await db.execute("SELECT * FROM materials WHERE id=?", (material_id,))
+        row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def set_material_enabled(material_id: int, enabled: int) -> None:
+    async with conn() as db:
+        await db.execute("UPDATE materials SET enabled=? WHERE id=?", (enabled, material_id))
+        await db.commit()
+
+
+async def remove_material(material_id: int) -> None:
+    async with conn() as db:
+        await db.execute("DELETE FROM material_chunks WHERE material_id=?", (material_id,))
+        await db.execute("DELETE FROM materials WHERE id=?", (material_id,))
+        await db.commit()
+
+
+async def clear_materials() -> None:
+    async with conn() as db:
+        await db.execute("DELETE FROM material_chunks")
+        await db.execute("DELETE FROM materials")
+        await db.commit()
+
+
+async def material_chunks(enabled_only: bool = True) -> list[dict[str, Any]]:
+    query = """SELECT c.id, c.material_id, c.chunk_no, c.content,
+                      m.title, m.source, m.enabled
+               FROM material_chunks c JOIN materials m ON m.id = c.material_id"""
+    if enabled_only:
+        query += " WHERE m.enabled=1"
+    query += " ORDER BY c.material_id ASC, c.chunk_no ASC"
+    async with conn() as db:
+        cur = await db.execute(query)
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+async def material_stats() -> dict[str, Any]:
+    async with conn() as db:
+        cur = await db.execute("SELECT COUNT(*) AS count, COALESCE(SUM(chars), 0) AS chars FROM materials")
+        row = await cur.fetchone()
+        cur = await db.execute("SELECT COUNT(*) AS count FROM material_chunks")
+        chunks = (await cur.fetchone())["count"]
+        cur = await db.execute("SELECT COUNT(*) AS count FROM materials WHERE enabled=1")
+        enabled = (await cur.fetchone())["count"]
+    return {"materials": row["count"], "chars": row["chars"], "chunks": chunks, "enabled": enabled}
+
+
 # --------------------------------- posts -----------------------------------
 async def create_post(*, text: str = "", kind: str = "custom", topic: str = "",
                       status: str = "draft", image_path: str | None = None,
@@ -370,11 +545,17 @@ async def stats() -> dict[str, Any]:
         last = await cur.fetchone()
         cur = await db.execute("SELECT COUNT(*) AS count FROM channels WHERE enabled=1")
         channels = (await cur.fetchone())["count"]
+        cur = await db.execute("SELECT COUNT(*) AS count FROM vk_groups WHERE enabled=1")
+        vk_groups = (await cur.fetchone())["count"]
+        cur = await db.execute("SELECT COUNT(*) AS count FROM materials")
+        materials = (await cur.fetchone())["count"]
     return {
         "by_status": by_status,
         "delivered": delivered,
         "last_published": dict(last) if last else None,
         "channels": channels,
+        "vk_groups": vk_groups,
+        "materials": materials,
     }
 
 

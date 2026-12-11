@@ -98,8 +98,8 @@ async def schedule_post(post_id: int, when_local: datetime) -> dict:
         raise ValueError("Пост не найден.")
     if when_local <= scheduler.now_local():
         raise ValueError("Это время уже прошло — выберите будущее.")
-    if not await db.channels_for_kind(post["kind"]):
-        raise ValueError("Сначала добавьте канал в «Админ-панель → Каналы».")
+    if not await db.has_publish_target(post["kind"]):
+        raise ValueError("Сначала добавьте канал или сообщество ВКонтакте в админ-панели.")
     await db.update_post(post_id, status="approved", scheduled_at=scheduler.to_utc_iso(when_local), error=None)
     await db.log_action(post_id, "scheduled", {"at": scheduler.to_utc_iso(when_local)})
     fresh = await db.get_post(post_id)

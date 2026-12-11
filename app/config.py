@@ -46,6 +46,9 @@ class Config:
     llm_api_key: str = _env("LLM_API_KEY")
     llm_model: str = _env("LLM_MODEL", "deepseek-chat")
     llm_max_tokens: int = _env_int("LLM_MAX_TOKENS", 400)
+    vk_token: str = _env("VK_TOKEN")
+    vk_group_id: str = _env("VK_GROUP_ID")
+    vk_api_version: str = _env("VK_API_VERSION", "5.199")
     db_path: Path = BASE_DIR / _env("DB_PATH", "data/bot.sqlite3")
     media_dir: Path = BASE_DIR / _env("MEDIA_DIR", "data/media")
 

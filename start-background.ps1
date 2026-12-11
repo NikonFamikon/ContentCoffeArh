@@ -14,7 +14,10 @@ if (Test-Path -LiteralPath $state) {
     }
 }
 
-$python = (Get-Command python).Source
+$python = Join-Path $root '.venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath $python)) {
+    $python = (Get-Command python).Source
+}
 $process = Start-Process -FilePath $python -ArgumentList @('-X', 'utf8', 'run_bot.py') `
     -WorkingDirectory $root -WindowStyle Hidden -PassThru
 Start-Sleep -Seconds 3

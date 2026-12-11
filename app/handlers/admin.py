@@ -1,7 +1,9 @@
-"""Админ-панель: каналы, админы, нейросеть, шаблоны, бренд, расписание."""
+"""Админ-панель: каналы, ВКонтакте, админы, нейросеть, база знаний, шаблоны, бренд."""
 from __future__ import annotations
 
 import html
+from io import BytesIO
+from pathlib import Path
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
@@ -17,7 +19,7 @@ from aiogram.types import (
     MessageOriginUser,
 )
 
-from .. import access, db, keyboards, llm, scheduler, templates
+from .. import access, db, generation, keyboards, knowledge, llm, scheduler, templates, vk
 from ..config import config
 
 router = Router(name="admin")
@@ -34,6 +36,10 @@ class AdminStates(StatesGroup):
     template_edit = State()
     morning_time = State()
     fact_time = State()
+    vk_add = State()
+    vk_token = State()
+    kb_add = State()
+    kb_ask = State()
 
 
 BRAND_FIELDS = [
@@ -79,7 +85,10 @@ async def render_panel() -> tuple[str, InlineKeyboardMarkup]:
     stats["admins"] = len(await access.admin_ids())
     text = (
         "🛠 <b>Админ-панель</b>\n\n"
-        f"📢 Каналов: <b>{stats['channels']}</b> · 👥 Админов: <b>{stats['admins']}</b>\n"
+        f"📢 Каналов: <b>{stats['channels']}</b> · "
+        f"📘 Сообществ ВК: <b>{stats.get('vk_groups', 0)}</b> · "
+        f"👥 Админов: <b>{stats['admins']}</b>\n"
+        f"📚 Материалов в базе знаний: <b>{stats.get('materials', 0)}</b>\n"
         f"🧠 ИИ: <b>{llm.provider_label(cfg['provider'])}</b> · {html.escape(cfg['model'])}\n"
         f"🕗 Автопостинг: <b>{'вкл' if settings.get('autopilot') == '1' else 'выкл'}</b> · "
         f"{settings.get('morning_time')} / {settings.get('fact_time')}\n"
@@ -172,16 +181,70 @@ async def render_schedule() -> tuple[str, InlineKeyboardMarkup]:
     settings = await db.get_settings(["autopilot", "morning_time", "fact_time"])
     auto = settings.get("autopilot") == "1"
     channels = await db.list_channels(enabled_only=True)
+    vk_groups = await db.list_vk_groups(enabled_only=True)
     text = (
         "🕗 <b>Расписание</b>\n\n"
         f"Автопостинг: <b>{'включён' if auto else 'выключен'}</b>\n"
         f"🌅 Утренний пост: <b>{settings.get('morning_time')}</b>\n"
         f"☀️ Факт дня: <b>{settings.get('fact_time')}</b>\n"
         f"⏭ Следующий запуск: {scheduler.next_run_text(settings)}\n"
-        f"📢 Каналов включено: {len(channels)}\n\n"
+        f"📢 Каналов включено: {len(channels)} · 📘 Сообществ ВК: {len(vk_groups)}\n\n"
         "В заданное время бот сам пришлёт черновик — публикуете вы."
     )
     return text, keyboards.schedule_menu(auto)
+
+
+async def render_vk() -> tuple[str, InlineKeyboardMarkup]:
+    groups = await db.list_vk_groups()
+    settings = await vk.get_settings()
+    lines = []
+    for index, group in enumerate(groups, start=1):
+        name = vk.group_label(group)
+        lines.append(
+            f"{index}. <b>{html.escape(name)}</b> · id {group['group_id']}\n"
+            f"   утро {'✅' if group['morning'] else '—'} · "
+            f"факт {'✅' if group['fact'] else '—'} · "
+            f"свой пост {'✅' if group['custom'] else '—'} · "
+            f"{'включено' if group['enabled'] else 'выключено'}"
+        )
+    body = "\n".join(lines) or "Пока ни одного сообщества. Добавьте группу ВКонтакте."
+    text = (
+        "📘 <b>ВКонтакте</b>\n\n"
+        f"Токен: <code>{html.escape(vk.mask_token(settings['token']))}</code>\n"
+        f"Версия API: <b>{html.escape(settings['version'])}</b>\n\n"
+        f"{body}\n\n"
+        "Посты уходят на стену сообщества от его имени. Нужен ключ доступа с правами "
+        "«Стена» и «Фотографии» (ключ сообщества или админа сообщества).\n"
+        "Кнопки: <b>1 🌅</b> — утренние, <b>☀️</b> — факты, <b>✍️</b> — свои посты, "
+        "<b>⏸</b> — вкл/выкл, <b>🗑</b> — удалить."
+    )
+    return text, keyboards.vk_menu(groups, bool(settings["token"]))
+
+
+async def render_kb() -> tuple[str, InlineKeyboardMarkup]:
+    settings = await db.get_settings(["kb_enabled"])
+    stats = await knowledge.stats()
+    materials = await db.list_materials(limit=50)
+    enabled = settings.get("kb_enabled") == "1"
+    lines = []
+    for material in materials[:12]:
+        mark = "✅" if material["enabled"] else "⏸"
+        lines.append(
+            f"{mark} <b>#{material['id']}</b> · {html.escape(material['title'] or 'Материал')} "
+            f"— {material['chars']} симв."
+        )
+    body = "\n".join(lines) or "Материалов пока нет."
+    text = (
+        "📚 <b>База знаний</b>\n\n"
+        f"Материалов: <b>{stats['materials']}</b> · фрагментов: <b>{stats['chunks']}</b> · "
+        f"символов: <b>{stats['chars']}</b>\n"
+        f"Использование при генерации: <b>{'включено' if enabled else 'выключено'}</b>\n\n"
+        f"{body}\n\n"
+        "Загрузите текст или файл (.txt, .md, .csv, .json, .log, .docx) — бот разобьёт его "
+        "на фрагменты и будет опираться на них при генерации постов и ответов.\n"
+        "Кнопка «❓ Спросить» отвечает <b>только по материалам</b>."
+    )
+    return text, keyboards.kb_menu(materials, enabled)
 
 
 async def render_stats() -> tuple[str, InlineKeyboardMarkup]:
@@ -197,8 +260,10 @@ async def render_stats() -> tuple[str, InlineKeyboardMarkup]:
         f"Запланировано: <b>{by.get('approved', 0)}</b>\n"
         f"Опубликовано: <b>{by.get('published', 0)}</b>\n"
         f"Ошибки: <b>{by.get('failed', 0) + by.get('unknown', 0)}</b>\n"
-        f"Доставок в каналы: <b>{stats['delivered']}</b>\n"
-        f"Каналов включено: <b>{stats['channels']}</b>\n"
+        f"Доставок (Telegram + ВК): <b>{stats['delivered']}</b>\n"
+        f"Каналов включено: <b>{stats['channels']}</b> · "
+        f"сообществ ВК: <b>{stats.get('vk_groups', 0)}</b>\n"
+        f"Материалов в базе знаний: <b>{stats.get('materials', 0)}</b>\n"
         f"Последняя публикация: {last_text}\n"
         f"Следующий запуск: {scheduler.next_run_text(settings)}\n"
         f"ИИ: {llm.provider_label(cfg['provider'])} · {html.escape(cfg['model'])}"
@@ -208,9 +273,11 @@ async def render_stats() -> tuple[str, InlineKeyboardMarkup]:
 
 SECTIONS = {
     "channels": render_channels,
+    "vk": render_vk,
     "llm": render_llm,
     "templates": render_templates,
     "brand": render_brand,
+    "kb": render_kb,
     "schedule": render_schedule,
     "stats": render_stats,
 }
@@ -419,6 +486,310 @@ async def channel_add_received(message: Message, state: FSMContext) -> None:
     text, markup = await render_channels()
     await message.answer(f"✅ Канал <b>{html.escape(chat.title or str(chat.id))}</b> добавлен.")
     await message.answer(text, reply_markup=markup)
+
+
+# ------------------------------ ВКонтакте ----------------------------------
+async def save_vk_and_show(message: Message, answer: str) -> None:
+    text, markup = await render_vk()
+    await message.answer(answer)
+    await message.answer(text, reply_markup=markup)
+
+
+async def find_vk_group(group_id: int) -> dict | None:
+    for group in await db.list_vk_groups():
+        if group["group_id"] == group_id:
+            return group
+    return None
+
+
+@router.callback_query(F.data.startswith("vk:"))
+async def vk_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await guard(callback):
+        return
+    parts = (callback.data or "").split(":")
+    action = parts[1]
+    if action == "token":
+        await state.set_state(AdminStates.vk_token)
+        cfg = await vk.get_settings()
+        await callback.answer()
+        await callback.message.answer(
+            "🔑 <b>Ключ доступа ВКонтакте</b>\n\n"
+            f"Сейчас: <code>{html.escape(vk.mask_token(cfg['token']))}</code>\n\n"
+            "Пришлите ключ одним сообщением. Он сохранится в базе и будет показан маскированно.\n"
+            "Где взять: сообщество → «Управление» → «Работа с API» → «Ключи доступа» → "
+            "создать ключ с правами «Стена» и «Фотографии».\n"
+            "Отмена — /cancel."
+        )
+        return
+    if action == "add":
+        cfg = await vk.get_settings()
+        if not cfg["token"]:
+            await callback.answer("Сначала задайте токен ВКонтакте", show_alert=True)
+            return
+        await state.set_state(AdminStates.vk_add)
+        await callback.answer()
+        await callback.message.answer(
+            "📘 Пришлите ссылку на сообщество или его ID:\n"
+            "<code>https://vk.com/club123</code>, <code>club123</code>, <code>-123</code>.\n\n"
+            "Вы должны быть администратором сообщества, а у токена — права на стену и фото.\n"
+            "Отмена — /cancel."
+        )
+        return
+    if action == "test":
+        await callback.answer("Проверяю связь…")
+        ok, result = await vk.test_connection()
+        await callback.message.answer(result)
+        return
+    try:
+        group_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректная кнопка", show_alert=True)
+        return
+    group = await find_vk_group(group_id)
+    if not group:
+        await callback.answer("Сообщество не найдено", show_alert=True)
+        return
+    if action == "del":
+        await edit(callback,
+                   f"Удалить сообщество <b>{html.escape(vk.group_label(group))}</b> "
+                   "из автопостинга?", keyboards.vk_delete_confirm(group))
+        await callback.answer()
+        return
+    if action == "delok":
+        await db.remove_vk_group(group_id)
+        text, markup = await render_vk()
+        await edit(callback, text, markup)
+        await callback.answer("Сообщество удалено")
+        return
+    if action == "toggle":
+        await db.update_vk_group(group_id, enabled=0 if group["enabled"] else 1)
+        await callback.answer("Переключено")
+    elif action in ("morning", "fact", "custom"):
+        await db.update_vk_group(group_id, **{action: 0 if group[action] else 1})
+        await callback.answer("Переключено")
+    else:
+        await callback.answer()
+        return
+    text, markup = await render_vk()
+    await edit(callback, text, markup)
+
+
+@router.message(AdminStates.vk_token)
+async def vk_token_received(message: Message, state: FSMContext) -> None:
+    if not await guard_message(message):
+        return
+    token = (message.text or "").strip()
+    if not 10 <= len(token) <= 500:
+        await message.answer("Ключ выглядит некорректно (10–500 символов).")
+        return
+    await db.set_setting("vk_token", token)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await state.clear()
+    await save_vk_and_show(
+        message,
+        f"✅ Токен ВКонтакте сохранён: <code>{html.escape(vk.mask_token(token))}</code>\n"
+        "Если сообщение с ключом осталось — удалите его вручную.",
+    )
+
+
+@router.message(AdminStates.vk_add)
+async def vk_add_received(message: Message, state: FSMContext) -> None:
+    if not await guard_message(message):
+        return
+    ref = (message.text or "").strip()
+    if not ref:
+        await message.answer("Пришлите ссылку на сообщество или его ID.")
+        return
+    progress = await message.answer("⏳ Проверяю сообщество…")
+    try:
+        info = await vk.resolve_group(ref)
+    except Exception as exc:  # noqa: BLE001 — показываем причину администратору
+        await progress.edit_text(f"⚠️ {html.escape(str(exc)[:300])}")
+        return
+    await db.add_vk_group(info["group_id"], info["name"], "", message.from_user.id)
+    await state.clear()
+    try:
+        await progress.delete()
+    except Exception:
+        pass
+    text, markup = await render_vk()
+    note = ""
+    if not info.get("is_admin"):
+        note = ("\n\n⚠️ ВКонтакте не подтвердил права администратора. Если публикация "
+                "не пройдёт, проверьте роль и права ключа.")
+    await message.answer(
+        f"✅ Сообщество <b>{html.escape(info['name'])}</b> · id {info['group_id']} добавлено.{note}"
+    )
+    await message.answer(text, reply_markup=markup)
+
+
+# ------------------------------ база знаний --------------------------------
+async def save_kb_and_show(message: Message, answer: str) -> None:
+    text, markup = await render_kb()
+    await message.answer(answer)
+    await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("kb:"))
+async def kb_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await guard(callback):
+        return
+    parts = (callback.data or "").split(":")
+    action = parts[1]
+    if action == "add":
+        await state.set_state(AdminStates.kb_add)
+        await callback.answer()
+        await callback.message.answer(
+            "📚 <b>Новый материал</b>\n\n"
+            "Пришлите текст сообщением или файл: .txt, .md, .csv, .json, .log, .docx "
+            "(до 2 МБ).\n"
+            "Бот разобьёт материал на фрагменты и будет опираться на них в ответах.\n"
+            "Отмена — /cancel."
+        )
+        return
+    if action == "ask":
+        if not (await db.list_materials(limit=1)):
+            await callback.answer("Сначала загрузите материалы", show_alert=True)
+            return
+        await state.set_state(AdminStates.kb_ask)
+        await callback.answer()
+        await callback.message.answer(
+            "❓ <b>Вопрос по материалам</b>\n\n"
+            "Напишите вопрос — модель ответит только по загруженным материалам. "
+            "Если ответа в них нет, так и скажет.\n"
+            "Отмена — /cancel."
+        )
+        return
+    if action == "toggle":
+        current = await db.get_setting("kb_enabled")
+        await db.set_setting("kb_enabled", "0" if current == "1" else "1")
+        text, markup = await render_kb()
+        await edit(callback, text, markup)
+        await callback.answer("Переключено")
+        return
+    if action == "clear":
+        await edit(callback, "Удалить <b>все</b> материалы базы знаний?",
+                   keyboards.kb_clear_confirm())
+        await callback.answer()
+        return
+    if action == "clearok":
+        await db.clear_materials()
+        text, markup = await render_kb()
+        await edit(callback, text, markup)
+        await callback.answer("Все материалы удалены")
+        return
+    try:
+        material_id = int(parts[2])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректная кнопка", show_alert=True)
+        return
+    material = await db.get_material(material_id)
+    if not material:
+        await callback.answer("Материал не найден", show_alert=True)
+        return
+    if action == "del":
+        await edit(callback,
+                   f"Удалить материал <b>#{material['id']} · "
+                   f"{html.escape(material['title'] or 'Материал')}</b>?",
+                   keyboards.kb_delete_confirm(material))
+        await callback.answer()
+        return
+    if action == "delok":
+        await db.remove_material(material_id)
+        text, markup = await render_kb()
+        await edit(callback, text, markup)
+        await callback.answer("Материал удалён")
+        return
+    await callback.answer()
+
+
+@router.message(AdminStates.kb_add)
+async def kb_add_received(message: Message, state: FSMContext) -> None:
+    if not await guard_message(message):
+        return
+    if message.document:
+        document = message.document
+        if document.file_size and document.file_size > knowledge.MAX_FILE_BYTES:
+            await message.answer("Файл больше 2 МБ — загрузите материал частями.")
+            return
+        name = document.file_name or "материал"
+        extension = Path(name).suffix.lower()
+        if extension not in knowledge.ALLOWED_EXTENSIONS:
+            await message.answer(
+                "Поддерживаются .txt, .md, .csv, .json, .log и .docx. "
+                "Пришлите файл в одном из этих форматов."
+            )
+            return
+        buffer = BytesIO()
+        try:
+            await message.bot.download(document, destination=buffer)
+        except Exception:
+            await message.answer("Не удалось скачать файл из Telegram. Попробуйте ещё раз.")
+            return
+        try:
+            title, text = knowledge.extract_document(name, buffer.getvalue())
+        except knowledge.MaterialError as exc:
+            await message.answer(f"⚠️ {exc}")
+            return
+        source = name
+    elif message.text:
+        text = message.text.strip()
+        if len(text) < 20:
+            await message.answer("Слишком короткий материал — нужно хотя бы 20 символов.")
+            return
+        title = knowledge.title_from_text(text)
+        source = f"Telegram · {message.from_user.id}"
+    else:
+        await message.answer("Пришлите текст или файл с материалом.")
+        return
+
+    try:
+        material_id, chunks = await knowledge.add_material(
+            title=title, text=text, source=source, added_by=message.from_user.id
+        )
+    except knowledge.MaterialError as exc:
+        await message.answer(f"⚠️ {exc}")
+        return
+    await state.clear()
+    await save_kb_and_show(
+        message,
+        f"✅ Материал <b>#{material_id}</b> добавлен: "
+        f"{html.escape(title[:80])} · фрагментов: <b>{chunks}</b>.",
+    )
+
+
+@router.message(AdminStates.kb_ask)
+async def kb_ask_received(message: Message, state: FSMContext) -> None:
+    if not await guard_message(message):
+        return
+    question = (message.text or "").strip()
+    if len(question) < 3:
+        await message.answer("Напишите вопрос хотя бы из трёх символов.")
+        return
+    await state.clear()
+    progress = await message.answer("⏳ Ищу ответ в материалах…")
+    try:
+        result = await generation.answer_from_knowledge(question)
+    except Exception as exc:  # noqa: BLE001 — показываем причину администратору
+        await progress.edit_text(f"⚠️ Не удалось ответить: {html.escape(str(exc)[:250])}")
+        return
+    try:
+        await progress.delete()
+    except Exception:
+        pass
+    lines = [f"❓ <b>Вопрос:</b> {html.escape(question)}",
+             f"💬 {html.escape(result['answer'])}"]
+    if result.get("sources"):
+        sources = " · ".join(
+            html.escape(f"{item['title']}" + (f" ({item['source']})" if item["source"] else ""))
+            for item in result["sources"]
+        )
+        lines.append(f"📚 <b>Источники:</b> {sources}")
+    await message.answer("\n\n".join(lines),
+                         reply_markup=keyboards.back("adm:kb", "⬅️ К материалам"))
 
 
 # -------------------------------- админы -----------------------------------

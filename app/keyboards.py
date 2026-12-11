@@ -113,17 +113,23 @@ def time_presets(kind: str) -> InlineKeyboardMarkup:
 
 
 def admin_menu(stats: dict, llm_line: str, auto_on: bool) -> InlineKeyboardMarkup:
+    vk_count = stats.get("vk_groups", 0)
+    materials = stats.get("materials", 0)
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text=f"📢 Каналы ({stats['channels']})", callback_data="adm:channels"),
+            InlineKeyboardButton(text=f"📘 ВКонтакте ({vk_count})", callback_data="adm:vk"),
+        ],
+        [
             InlineKeyboardButton(text=f"👥 Админы ({stats['admins']})", callback_data="adm:admins"),
-        ],
-        [
             InlineKeyboardButton(text="🧠 Нейросеть", callback_data="adm:llm"),
-            InlineKeyboardButton(text="📝 Шаблоны", callback_data="adm:templates"),
         ],
         [
+            InlineKeyboardButton(text="📝 Шаблоны", callback_data="adm:templates"),
             InlineKeyboardButton(text="🎨 Бренд и стиль", callback_data="adm:brand"),
+        ],
+        [
+            InlineKeyboardButton(text=f"📚 База знаний ({materials})", callback_data="adm:kb"),
             InlineKeyboardButton(text="🕗 Расписание", callback_data="adm:schedule"),
         ],
         [
@@ -260,3 +266,73 @@ def schedule_menu(auto_on: bool) -> InlineKeyboardMarkup:
         ],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="adm:back")],
     ])
+
+
+def vk_menu(groups: list[dict], token_set: bool) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for index, group in enumerate(groups, start=1):
+        gid = group["group_id"]
+        rows.append([
+            InlineKeyboardButton(text=f"{index} 🌅{'✅' if group['morning'] else '—'}",
+                                 callback_data=f"vk:morning:{gid}"),
+            InlineKeyboardButton(text=f"☀️{'✅' if group['fact'] else '—'}",
+                                 callback_data=f"vk:fact:{gid}"),
+            InlineKeyboardButton(text=f"✍️{'✅' if group['custom'] else '—'}",
+                                 callback_data=f"vk:custom:{gid}"),
+            InlineKeyboardButton(text=("⏸" if group["enabled"] else "▶️"),
+                                 callback_data=f"vk:toggle:{gid}"),
+            InlineKeyboardButton(text="🗑", callback_data=f"vk:del:{gid}"),
+        ])
+    rows.append([
+        InlineKeyboardButton(text=("🔑 Токен ✅" if token_set else "🔑 Задать токен"),
+                             callback_data="vk:token"),
+        InlineKeyboardButton(text="➕ Добавить", callback_data="vk:add"),
+    ])
+    rows.append([InlineKeyboardButton(text="📡 Проверить связь", callback_data="vk:test")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def vk_delete_confirm(group: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗑 Удалить", callback_data=f"vk:delok:{group['group_id']}"),
+        InlineKeyboardButton(text="Отмена", callback_data="adm:vk"),
+    ]])
+
+
+def kb_menu(materials: list[dict], enabled: bool) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text="➕ Загрузить материал", callback_data="kb:add"),
+            InlineKeyboardButton(text="❓ Спросить", callback_data="kb:ask"),
+        ],
+        [InlineKeyboardButton(
+            text=("⚙️ Материалы в генерации: вкл" if enabled else "⚙️ Материалы в генерации: выкл"),
+            callback_data="kb:toggle",
+        )],
+    ]
+    for material in materials[:8]:
+        title = (material["title"] or "Материал").replace("\n", " ")[:24]
+        mark = "✅" if material["enabled"] else "⏸"
+        rows.append([InlineKeyboardButton(
+            text=f"{mark} #{material['id']} · {title}",
+            callback_data=f"kb:del:{material['id']}",
+        )])
+    if materials:
+        rows.append([InlineKeyboardButton(text="🗑 Очистить всё", callback_data="kb:clear")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def kb_delete_confirm(material: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗑 Удалить", callback_data=f"kb:delok:{material['id']}"),
+        InlineKeyboardButton(text="Отмена", callback_data="adm:kb"),
+    ]])
+
+
+def kb_clear_confirm() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗑 Удалить все материалы", callback_data="kb:clearok"),
+        InlineKeyboardButton(text="Отмена", callback_data="adm:kb"),
+    ]])

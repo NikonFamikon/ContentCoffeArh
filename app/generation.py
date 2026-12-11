@@ -6,7 +6,7 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import content, db, llm, templates
+from . import content, db, knowledge, llm, templates
 from .config import config
 
 log = logging.getLogger(__name__)
@@ -19,8 +19,18 @@ SYSTEM_TEMPLATE = (
     "Тон: {tone}.\n"
     "2–4 коротких предложения, до 600 символов, без markdown и без кавычек вокруг текста.\n"
     "Не выдумывай цены, акции, адреса, меню, даты, график и наличие. Не обещай пользу для здоровья.\n"
+    "Если в задании есть «Материалы базы знаний», бери сведения только из них "
+    "и не добавляй факты, которых там нет.\n"
     "Только безалкогольные напитки: кофе, чай, какао, молоко. Алкоголь запрещён.\n"
     "Верни только готовый текст поста, без пояснений."
+)
+
+KNOWLEDGE_SYSTEM_TEMPLATE = (
+    "Ты ассистент кофейни «{brand}». Отвечай по-русски кратко и по делу, "
+    "опираясь только на материалы, которые приложены к вопросу.\n"
+    "Не используй свои знания и не придумывай факты, цены, адреса и даты.\n"
+    "Если в материалах нет ответа, честно скажи: «В загруженных материалах нет ответа на этот вопрос».\n"
+    "Верни только ответ, без пояснений и без markdown."
 )
 
 ALCOHOL_RE = re.compile(
@@ -65,6 +75,24 @@ def _custom_fallback(topic: str) -> str:
     )
 
 
+def _knowledge_query(kind: str, topic: str, fact: str, brand: str) -> str:
+    if kind == "fact":
+        return fact
+    if kind == "morning":
+        return f"утренний пост капучино кофейня {brand}"
+    return topic.strip() or f"кофе кофейня {brand}"
+
+async def _knowledge_block(query: str) -> tuple[str, list[dict[str, str]]]:
+    """Возвращает фрагменты загруженных материалов для опоры ответа."""
+    if not query.strip():
+        return "", []
+    try:
+        return await knowledge.context_for(query)
+    except Exception:  # noqa: BLE001 — база знаний не должна ломать генерацию
+        log.exception("Не удалось прочитать базу знаний")
+        return "", []
+
+
 async def generate_post(kind: str, *, topic: str = "", instruction: str = "") -> dict:
     """Генерирует пост. При недоступности ИИ возвращает резервный текст."""
     settings = await db.get_settings()
@@ -78,6 +106,21 @@ async def generate_post(kind: str, *, topic: str = "", instruction: str = "") ->
         task = templates.build_task("morning", settings, date_text=date_text)
     else:
         task = f"Напиши пост для Telegram-канала кофейни «{brand}» на тему: {topic.strip() or 'кофе'}."
+
+    knowledge_sources: list[dict[str, str]] = []
+    # Утренний пост идёт по жёсткому шаблону — материалы в него не подмешиваем.
+    if settings.get("kb_enabled") == "1" and kind != "morning":
+        block, knowledge_sources = await _knowledge_block(
+            _knowledge_query(kind, topic, fact, brand)
+        )
+        if block:
+            task += (
+                "\n\nМатериалы базы знаний (используй только эти сведения; "
+                "если чего-то нет в материалах — не добавляй):\n"
+                f"{block}\n\n"
+                "Напиши пост, опираясь на материалы. Не пересказывай их дословно "
+                "и не вставляй служебные заголовки."
+            )
     if instruction.strip():
         task += "\nДополнительно: " + instruction.strip()
 
@@ -104,7 +147,41 @@ async def generate_post(kind: str, *, topic: str = "", instruction: str = "") ->
 
     if fact_hash:
         await db.mark_fact_used(fact_hash)
-    return {"text": text, "ai_ok": ai_ok, "error": error, "fact": fact, "source": source}
+    return {"text": text, "ai_ok": ai_ok, "error": error, "fact": fact,
+            "source": source, "materials": knowledge_sources}
+
+
+async def answer_from_knowledge(question: str, *, limit: int = 4) -> dict:
+    """Отвечает на вопрос строго по загруженным материалам."""
+    question = (question or "").strip()
+    if len(question) < 3:
+        raise ValueError("Вопрос слишком короткий.")
+    settings = await db.get_settings()
+    brand = settings.get("brand_name") or "1638"
+    results = await knowledge.search(question, limit=limit)
+    if not results:
+        return {
+            "answer": "В загруженных материалах нет ответа на этот вопрос.",
+            "found": False, "sources": [], "ai_ok": True,
+        }
+    context = knowledge.build_context(results)
+    system = KNOWLEDGE_SYSTEM_TEMPLATE.format(brand=brand)
+    task = (
+        f"Вопрос: {question}\n\n"
+        f"Материалы базы знаний:\n{context}\n\n"
+        "Ответь на вопрос только по этим материалам. Если ответа в них нет — "
+        "скажи, что в загруженных материалах нет ответа."
+    )
+    raw = await llm.chat(system, task)
+    answer = clean_text(raw)
+    if not answer:
+        raise llm.LLMError("Модель вернула пустой ответ.")
+    return {
+        "answer": answer,
+        "found": True,
+        "sources": knowledge.sources(results),
+        "ai_ok": True,
+    }
 
 
 async def rewrite_text(text: str, instruction: str) -> str:

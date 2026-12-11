@@ -12,7 +12,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from aiogram.types import FSInputFile
 
-from . import db, keyboards
+from . import db, keyboards, vk
 from .config import config
 
 log = logging.getLogger(__name__)
@@ -58,9 +58,26 @@ def channel_names(channels: list[dict[str, Any]]) -> str:
     return " · ".join(names)
 
 
-def render_preview(post: dict[str, Any], signature: str, channels: list[dict[str, Any]]) -> str:
+def vk_names(groups: list[dict[str, Any]]) -> str:
+    if not groups:
+        return "⚠️ сообщества не добавлены"
+    return " · ".join(html.escape(vk.group_label(group)) for group in groups)
+
+
+def destinations(channels: list[dict[str, Any]], vk_groups: list[dict[str, Any]]) -> str:
+    lines = []
+    if channels:
+        lines.append(f"Telegram: {channel_names(channels)}")
+    if vk_groups:
+        lines.append(f"ВКонтакте: {vk_names(vk_groups)}")
+    return "\n".join(lines) or "⚠️ получатели не добавлены"
+
+
+def render_preview(post: dict[str, Any], signature: str, channels: list[dict[str, Any]],
+                   vk_groups: list[dict[str, Any]] = ()) -> str:
     kind = keyboards.KIND_LABELS.get(post.get("kind", "custom"), "Пост")
-    parts = [f"<b>{kind} · #{post['id']}</b>", f"<b>Куда:</b> {channel_names(channels)}"]
+    parts = [f"<b>{kind} · #{post['id']}</b>",
+             f"<b>Куда:</b>\n{destinations(channels, vk_groups)}"]
     if post.get("scheduled_at"):
         parts.append(f"<b>Запланирован:</b> {local_time(post['scheduled_at'])} (МСК)")
     body = compose_text(post, signature)
@@ -73,7 +90,8 @@ async def send_preview(bot: Bot, admin_id: int, post: dict[str, Any],
     if signature is None:
         signature = await db.get_setting("signature")
     channels = await db.channels_for_kind(post["kind"])
-    caption = render_preview(post, signature, channels)
+    vk_groups = await db.vk_groups_for_kind(post["kind"])
+    caption = render_preview(post, signature, channels, vk_groups)
     image = post.get("image_path")
     if markup is None:
         markup = keyboards.post_actions(post, keyboards.review_token(post, signature))
@@ -101,26 +119,38 @@ async def send_preview(bot: Bot, admin_id: int, post: dict[str, Any],
 def describe_result(post: dict[str, Any], result: dict[str, Any]) -> str:
     if result.get("reason"):
         return f"⚠️ Пост #{post['id']}: {result['reason']}"
-    lines = [f"✅ Пост #{post['id']} опубликован в {result['sent']} канал(ов)."]
+    sent = result.get("sent", 0)
+    vk_sent = result.get("vk_sent", 0)
+    lines = []
+    if sent or vk_sent:
+        lines.append(f"✅ Пост #{post['id']} опубликован: "
+                     f"Telegram — {sent} · ВКонтакте — {vk_sent}.")
+    else:
+        lines.append(f"⚠️ Пост #{post['id']} не опубликован.")
+    for warning in result.get("warnings", []):
+        lines.append(f"⚠️ {html.escape(str(warning)[:200])}")
     for name, error in result.get("errors", []):
-        lines.append(f"⚠️ {html.escape(name)}: {html.escape(error[:200])}")
+        lines.append(f"⚠️ {html.escape(name)}: {html.escape(str(error)[:200])}")
     if result.get("unknown"):
-        lines.append("❔ Часть отправок с неизвестным результатом — проверьте каналы вручную.")
+        lines.append("❔ Часть отправок с неизвестным результатом — проверьте каналы и стену вручную.")
     return "\n".join(lines)
 
 
 async def publish(bot: Bot, post: dict[str, Any]) -> dict[str, Any]:
-    """Атомарно публикует пост во все включённые для его типа каналы."""
+    """Атомарно публикует пост в Telegram-каналы и на стены сообществ ВКонтакте."""
     if not await db.claim_post(post["id"]):
-        return {"sent": 0, "errors": [], "unknown": 0, "reason": "Пост уже опубликован или публикуется."}
+        return {"sent": 0, "vk_sent": 0, "errors": [], "warnings": [], "unknown": 0,
+                "reason": "Пост уже опубликован или публикуется."}
     fresh = await db.get_post(post["id"])
     if not fresh:
-        return {"sent": 0, "errors": [], "unknown": 0, "reason": "Пост не найден."}
+        return {"sent": 0, "vk_sent": 0, "errors": [], "warnings": [], "unknown": 0,
+                "reason": "Пост не найден."}
     targets = await db.channels_for_kind(fresh["kind"])
-    if not targets:
-        await db.update_post(fresh["id"], status="draft", error="Нет каналов для публикации")
-        return {"sent": 0, "errors": [], "unknown": 0,
-                "reason": "Добавьте канал в «Админ-панель → Каналы»."}
+    vk_targets = await db.vk_groups_for_kind(fresh["kind"])
+    if not targets and not vk_targets:
+        await db.update_post(fresh["id"], status="draft", error="Нет получателей для публикации")
+        return {"sent": 0, "vk_sent": 0, "errors": [], "warnings": [], "unknown": 0,
+                "reason": "Добавьте Telegram-канал или сообщество ВКонтакте в админ-панели."}
 
     signature = await db.get_setting("signature")
     text = compose_text(fresh, signature)
@@ -128,17 +158,25 @@ async def publish(bot: Bot, post: dict[str, Any]) -> dict[str, Any]:
     image = image if image and Path(image).is_file() else None
     if not text:
         await db.update_post(fresh["id"], status="draft", error="Пустой текст")
-        return {"sent": 0, "errors": [], "unknown": 0, "reason": "Текст поста пуст."}
-    if image and tg_len(text) > CAPTION_LIMIT:
+        return {"sent": 0, "vk_sent": 0, "errors": [], "warnings": [], "unknown": 0,
+                "reason": "Текст поста пуст."}
+    if targets and image and tg_len(text) > CAPTION_LIMIT:
         await db.update_post(fresh["id"], status="draft", error="Текст длиннее 1024 символов для фото")
-        return {"sent": 0, "errors": [], "unknown": 0,
+        return {"sent": 0, "vk_sent": 0, "errors": [], "warnings": [], "unknown": 0,
                 "reason": f"Текст с подписью длиннее {CAPTION_LIMIT} символов. Сократите текст или уберите фото."}
-    if not image and tg_len(text) > TEXT_LIMIT:
+    if targets and not image and tg_len(text) > TEXT_LIMIT:
         await db.update_post(fresh["id"], status="draft", error="Текст длиннее 4096 символов")
-        return {"sent": 0, "errors": [], "unknown": 0, "reason": "Текст длиннее 4096 символов."}
+        return {"sent": 0, "vk_sent": 0, "errors": [], "warnings": [], "unknown": 0,
+                "reason": "Текст длиннее 4096 символов."}
+    if vk_targets and len(text) > vk.MAX_TEXT:
+        await db.update_post(fresh["id"], status="draft", error="Текст длиннее лимита ВКонтакте")
+        return {"sent": 0, "vk_sent": 0, "errors": [], "warnings": [], "unknown": 0,
+                "reason": f"Текст длиннее {vk.MAX_TEXT} символов — ВКонтакте его не примет."}
 
     sent = 0
+    vk_sent = 0
     errors: list[tuple[str, str]] = []
+    warnings: list[str] = []
     unknown = 0
     for channel in targets:
         chat_id = channel["chat_id"]
@@ -156,26 +194,51 @@ async def publish(bot: Bot, post: dict[str, Any]) -> dict[str, Any]:
             is_api = isinstance(exc, TelegramAPIError)
             if is_network or not is_api:
                 unknown += 1
-            await db.save_delivery(fresh["id"], chat_id, None, "unknown" if is_network or not is_api else "failed", error)
+            await db.save_delivery(fresh["id"], chat_id, None,
+                                   "unknown" if is_network or not is_api else "failed", error)
             errors.append((name, error))
             log.warning("Ошибка публикации #%s в %s: %s", fresh["id"], chat_id, error)
             continue
         sent += 1
         await db.save_delivery(fresh["id"], chat_id, message.message_id, "ok")
 
-    if sent:
+    for group in vk_targets:
+        name = f"ВК «{vk.group_label(group)}»"
+        delivery_key = f"vk:{group['group_id']}"
+        try:
+            outcome = await vk.publish_post(group, text, image)
+        except Exception as exc:
+            transient = bool(getattr(exc, "transient", False))
+            error = str(exc)[:500]
+            if transient:
+                unknown += 1
+            await db.save_delivery(fresh["id"], delivery_key, None,
+                                   "unknown" if transient else "failed", error)
+            errors.append((name, error))
+            log.warning("Ошибка публикации #%s в %s: %s", fresh["id"], name, error)
+            continue
+        vk_sent += 1
+        await db.save_delivery(fresh["id"], delivery_key, outcome.get("post_id"), "ok")
+        if outcome.get("warning"):
+            warnings.append(f"{name}: {outcome['warning']}")
+
+    if sent or vk_sent:
         summary = ""
         if errors:
-            summary = "Не все каналы: " + "; ".join(f"{name}: {error[:120]}" for name, error in errors)
+            summary = "Не все получатели: " + "; ".join(
+                f"{name}: {error[:120]}" for name, error in errors
+            )
         await db.update_post(fresh["id"], status="published", published_at=db.utcnow(),
                              error=summary[:500], scheduled_at=None)
-        await db.log_action(fresh["id"], "published", {"sent": sent, "errors": len(errors)})
+        await db.log_action(fresh["id"], "published",
+                            {"sent": sent, "vk_sent": vk_sent, "errors": len(errors)})
     else:
         status = "unknown" if unknown else "failed"
         summary = "; ".join(f"{name}: {error[:120]}" for name, error in errors)
         await db.update_post(fresh["id"], status=status, error=summary[:500])
         await db.log_action(fresh["id"], "publish_failed", {"error": summary[:500]})
-    return {"sent": sent, "errors": errors, "unknown": unknown}
+    return {"sent": sent, "vk_sent": vk_sent, "errors": errors,
+            "warnings": warnings, "unknown": unknown}
 
 
 

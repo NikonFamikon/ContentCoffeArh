@@ -1,0 +1,11 @@
+.env
+data/
+__pycache__/
+*.pyc
+__old/
+.venv/
+.tmp/
+.pip-cache/
+wheels/
+tests/tmp/
+1638-bot-update.zip

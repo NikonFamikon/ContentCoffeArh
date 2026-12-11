@@ -1,0 +1,12 @@
+# Локальные артефакты не должны попадать в Docker-сборку.
+.venv/
+.tmp/
+.pip-cache/
+wheels/
+tests/tmp/
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+data/
+.git/
